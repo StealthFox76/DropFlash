@@ -1,0 +1,334 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>DropFlash</title>
+<style>
+*{box-sizing:border-box;margin:0;padding:0}
+:root{--line:#ffffff1f;--mute:#9a9aad;--a:#7c5cff;--b:#00e0ff}
+html,body{height:100%;background:#07070b;color:#f4f4f8;font:15px/1.5 Inter,system-ui,sans-serif;overflow:hidden}
+#flash{position:fixed;inset:0;opacity:0;pointer-events:none}
+main{position:relative;height:100%;height:100dvh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:18px;padding:20px;overflow:auto}
+h1{font-size:clamp(34px,9vw,68px);letter-spacing:-.04em;line-height:1;text-shadow:0 2px 24px #000}
+h1 span{background:linear-gradient(90deg,var(--a),var(--b));-webkit-background-clip:text;background-clip:text;color:transparent}
+p{color:var(--mute);text-align:center}
+#ui{width:min(620px,100%);display:flex;flex-direction:column;gap:14px;background:#0d0d14d9;border:1px solid var(--line);border-radius:22px;padding:18px;backdrop-filter:blur(14px)}
+#drop{display:block;border:1.5px dashed #ffffff3a;border-radius:16px;padding:30px 16px;text-align:center;cursor:pointer;transition:.2s}
+#drop:hover,#drop:focus-visible,body.over #drop{border-color:var(--b);background:#00e0ff10}
+#drop b{display:block;font-size:18px}
+#drop small{color:var(--mute)}
+.row{display:flex;gap:10px;flex-wrap:wrap;align-items:center;justify-content:center}
+button{font:inherit;color:inherit;background:#ffffff0d;border:1px solid var(--line);border-radius:999px;padding:9px 18px;cursor:pointer}
+button:hover{background:#ffffff1c}
+button:disabled{opacity:.35;cursor:default}
+button.on{background:linear-gradient(90deg,var(--a),#3b8cff);border-color:transparent}
+canvas{width:100%;height:72px;border-radius:10px;background:#ffffff08;cursor:pointer}
+label{display:flex;gap:8px;align-items:center;color:var(--mute);font-size:13px}
+input[type=range]{width:110px;accent-color:var(--a)}
+#status{min-height:22px;font-size:13px}
+#warn{position:fixed;inset:0;z-index:5;background:#07070bf7;display:flex;align-items:center;justify-content:center;padding:24px}
+#warn div{max-width:420px;text-align:center;display:flex;flex-direction:column;gap:16px;align-items:center}
+body.clean main{opacity:0;pointer-events:none}
+[hidden]{display:none!important}
+</style>
+</head>
+<body>
+<div id="flash"></div>
+<div id="warn"><div>
+  <h2>⚠ Flashing lights</h2>
+  <p>This site flashes the whole screen. It can trigger seizures in people with photosensitive epilepsy. Don't continue if you or anyone watching is at risk. Press Esc at any time to stop.</p>
+  <button id="agree" class="on">I understand, continue</button>
+</div></div>
+<main>
+  <h1>Drop<span>Flash</span></h1>
+  <p>Your music, in light.</p>
+  <section id="ui">
+    <label id="drop" for="file" tabindex="0" style="display:block;font-size:15px;color:inherit">
+      <b>Drop an audio file</b><small>or tap to choose one. It never leaves your device.</small>
+    </label>
+    <input id="file" type="file" accept="audio/*,.mp3,.wav,.ogg,.flac,.m4a,.aac,.opus,.weba" hidden>
+    <canvas id="wave" hidden aria-label="Song timeline, click to seek"></canvas>
+    <div class="row">
+      <button id="play" disabled>Play</button>
+      <button id="mic">🎙 Use microphone</button>
+      <button id="full">Fullscreen</button>
+      <button id="hide">Lights only</button>
+    </div>
+    <div class="row">
+      <label>Brightness <input id="bright" type="range" min="10" max="100" value="70"></label>
+      <label>Sensitivity <input id="sens" type="range" min="1" max="10" value="5"></label>
+      <label><input id="safe" type="checkbox" checked> Safe mode (max 3 flashes/sec)</label>
+    </div>
+    <p id="status" role="status"></p>
+  </section>
+</main>
+<audio id="audio"></audio>
+<script>
+/* ---------- analysis (pure functions) ---------- */
+const HOP = 512;
+function envelopes(x, rate) {
+  const n = Math.floor(x.length / HOP);
+  const low = new Float32Array(n), full = new Float32Array(n);
+  const k = 1 - Math.exp(-2 * Math.PI * 150 / rate); // ~150 Hz low-pass for kicks
+  let l1 = 0, l2 = 0;
+  for (let i = 0; i < n; i++) {
+    let sl = 0, sf = 0;
+    for (let j = i * HOP; j < (i + 1) * HOP; j++) {
+      l1 += k * (x[j] - l1); l2 += k * (l1 - l2);
+      sl += l2 * l2; sf += x[j] * x[j];
+    }
+    low[i] = Math.sqrt(sl / HOP); full[i] = Math.sqrt(sf / HOP);
+  }
+  return { low, full };
+}
+// how sharply loudness rises at each frame
+function rises(env) {
+  let max = 1e-9;
+  for (const v of env) if (v > max) max = v;
+  const out = new Float32Array(env.length);
+  for (let i = 2; i < env.length; i++)
+    out[i] = Math.max(0, Math.log1p(20 * env[i] / max) - Math.log1p(20 * env[i - 2] / max));
+  return out;
+}
+function peaks(o, fps, sens, gap) {
+  const out = [], w = Math.round(fps * .5), mult = 2.6 - sens * .18;
+  let sum = 0, lo = 0, hi = 0, last = -1e9;
+  for (let i = 1; i < o.length - 1; i++) {
+    while (hi < Math.min(o.length, i + w)) sum += o[hi++];
+    while (lo < i - w) sum -= o[lo++];
+    if (o[i] > o[i-1] && o[i] >= o[i+1] && o[i] > sum / (hi - lo) * mult + .08 && (i - last) / fps >= gap) {
+      out.push(i / fps); last = i;
+    }
+  }
+  return out;
+}
+// tempo by autocorrelation, then a beat grid that snaps to real onsets
+function beats(o, fps) {
+  const min = Math.round(fps * 60 / 180), max = Math.round(fps * 60 / 70);
+  const score = [];
+  let best = 0, lag = 0;
+  for (let L = min - 1; L <= max + 1; L++) {
+    let s = 0;
+    for (let i = L; i < o.length; i++) s += o[i] * o[i - L];
+    score[L] = s / Math.max(1, o.length - L);
+    if (L >= min && L <= max && score[L] > best) { best = score[L]; lag = L; }
+  }
+  if (!lag) return [];
+  const a = score[lag-1], c = score[lag+1], d = a - 2 * best + c;
+  const period = lag + (d ? Math.max(-.5, Math.min(.5, .5 * (a - c) / d)) : 0);
+  let phase = 0, top = -1;
+  for (let p = 0; p < lag; p++) {
+    let s = 0;
+    for (let t = p; t < Math.min(o.length, p + period * 32); t += period) s += o[Math.round(t)] || 0;
+    if (s > top) { top = s; phase = p; }
+  }
+  const out = [], reach = Math.round(period * .1);
+  for (let t = phase; t < o.length; t += period) {
+    let at = Math.round(t), v = 0;
+    for (let i = Math.round(t) - reach; i <= t + reach; i++) if (o[i] > v) { v = o[i]; at = i; }
+    if (v > 0) t = at;
+    out.push(t / fps);
+  }
+  return out;
+}
+// a drop = bass and loudness jump compared with the few seconds before
+function drops(low, full, fps) {
+  const sumOf = e => { const p = new Float64Array(e.length + 1); e.forEach((v, i) => p[i+1] = p[i] + v); return p; };
+  const L = sumOf(low), F = sumOf(full), n = low.length;
+  const avg = (p, a, b) => (p[b] - p[a]) / Math.max(1, b - a);
+  const meanL = L[n] / n, meanF = F[n] / n;
+  const before = Math.round(fps * 4), after = Math.round(fps * 2), found = [];
+  for (let i = before; i < n - after; i += 4) {
+    const nl = avg(L, i, i + after), nf = avg(F, i, i + after);
+    const ratio = nl / (avg(L, i - before, i) + meanL * .1);
+    if (ratio > 1.5 && nl > meanL * 1.15 && nf > meanF) found.push({ i, ratio });
+  }
+  found.sort((a, b) => b.ratio - a.ratio);
+  const picked = [];
+  for (const f of found) if (picked.every(p => Math.abs(p - f.i) > fps * 12)) picked.push(f.i);
+  const rl = rises(low);
+  return picked.map(i => { // move to the sharpest bass hit nearby
+    let at = i, v = 0;
+    for (let j = Math.max(0, i - fps | 0); j < Math.min(n, i + fps); j++) {
+      const s = rl[j] * (avg(L, j, Math.min(n, j + 20)) / (meanL || 1));
+      if (s > v) { v = s; at = j; }
+    }
+    return at / fps;
+  }).sort((a, b) => a - b);
+}
+function analyse(x, rate, sens) {
+  const fps = rate / HOP, { low, full } = envelopes(x, rate);
+  const kick = rises(low), all = rises(full);
+  const mix = all.map((v, i) => v + kick[i]);
+  const d = drops(low, full, fps);
+  const top = low.reduce((m, v) => Math.max(m, v), 0);
+  const k = peaks(kick, fps, sens, .18).filter(t => { // ignore faint bass: not a real kick
+    const i = Math.round(t * fps);
+    return Math.max(...low.subarray(i, i + 8)) > top * .15;
+  });
+  const b = beats(mix, fps).filter(t => full[Math.round(t * fps)] > .01 || low[Math.round(t * fps)] > .005);
+  const events = d.map(t => ({ t, type: 'drop' }));
+  const add = (t, type, gap) => { if (events.every(e => Math.abs(e.t - t) > gap)) events.push({ t, type }); };
+  k.forEach(t => add(t, 'kick', .09));
+  b.forEach(t => add(t, 'beat', .12));
+  events.sort((a, b) => a.t - b.t);
+  return { events, drops: d, full };
+}
+/* ---------- interface ---------- */
+if (typeof document !== 'undefined') {
+const $ = id => document.getElementById(id);
+const audio = $('audio'), flashEl = $('flash'), wave = $('wave'), status = $('status');
+const COLORS = ['#7c5cff', '#00e0ff', '#2bffa8', '#ffd24a', '#4a7dff'];
+let ctx, mono, rate, song, next = 0, level = 0, decay = .1, lastFlash = -9, hue = 0, burst = [], url, job = 0;
+let mic = null;
+const say = t => status.textContent = t;
+const audioCtx = () => { ctx = ctx || new (window.AudioContext || window.webkitAudioContext)(); ctx.resume(); return ctx; };
+function flash(type) {
+  const now = performance.now() / 1000, safe = $('safe').checked;
+  if (now - lastFlash < (safe ? .34 : .07)) return;
+  lastFlash = now;
+  if (type !== 'kick') hue = (hue + 1) % COLORS.length;
+  flashEl.style.background = type === 'drop' ? '#fff' : COLORS[hue];
+  level = { drop: 1, kick: .8, beat: .5 }[type] * $('bright').value / 100;
+  decay = (type === 'drop' ? .45 : .11) * (safe ? 1.6 : 1);
+  if (type === 'drop' && !safe) burst = [1,2,3,4,5,6,7].map(i => now + i * .11);
+}
+function stopLights() { level = 0; burst = []; flashEl.style.opacity = 0; }
+async function load(file) {
+  if (!file) return;
+  const mine = ++job;
+  stopMic(); audio.pause(); stopLights();
+  song = null; $('play').disabled = true; wave.hidden = true;
+  say('Analysing ' + file.name + '…');
+  try {
+    const buf = await audioCtx().decodeAudioData(await file.arrayBuffer());
+    await new Promise(r => setTimeout(r, 30));
+    if (mine !== job) return;
+    rate = buf.sampleRate;
+    mono = new Float32Array(buf.length);
+    for (let c = 0; c < buf.numberOfChannels; c++) {
+      const d = buf.getChannelData(c);
+      for (let i = 0; i < d.length; i++) mono[i] += d[i] / buf.numberOfChannels;
+    }
+    song = analyse(mono, rate, +$('sens').value);
+  } catch (e) {
+    if (mine === job) say("Your browser couldn't read that file. Try MP3, WAV or M4A.");
+    return;
+  }
+  if (url) URL.revokeObjectURL(url);
+  url = URL.createObjectURL(file);
+  audio.src = url; next = 0;
+  $('play').disabled = false; wave.hidden = false;
+  say(file.name + ' · ' + song.drops.length + ' drop(s) found');
+  audio.play().catch(() => say('Ready. Press Play.'));
+}
+function seek() { next = song ? song.events.findIndex(e => e.t >= audio.currentTime) : 0; if (next < 0) next = song.events.length; burst = []; }
+audio.onseeked = seek;
+audio.onplay = () => { seek(); $('play').textContent = 'Pause'; };
+audio.onpause = () => { $('play').textContent = 'Play'; stopLights(); };
+function draw() {
+  if (wave.hidden) return;
+  const w = wave.width = wave.clientWidth * devicePixelRatio, h = wave.height = 72 * devicePixelRatio;
+  const g = wave.getContext('2d'), e = song.full, dur = e.length * HOP / rate, done = audio.currentTime / dur * w;
+  for (let x = 0; x < w; x += 3) {
+    const a = Math.min(1, (e[Math.floor(x / w * e.length)] || 0) * 2.5) * h * .85 + 2;
+    g.fillStyle = x < done ? '#00e0ff' : '#ffffff40';
+    g.fillRect(x, (h - a) / 2, 2, a);
+  }
+  g.fillStyle = '#ff4fd8';
+  song.drops.forEach(t => g.fillRect(t / dur * w, 0, 2 * devicePixelRatio, h));
+}
+/* live microphone */
+async function startMic() {
+  const mine = ++job;
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: false, noiseSuppression: false, autoGainControl: false } });
+    if (mine !== job) return stream.getTracks().forEach(t => t.stop());
+    audio.pause();
+    const src = audioCtx().createMediaStreamSource(stream), an = ctx.createAnalyser();
+    an.fftSize = 2048; an.smoothingTimeConstant = 0;
+    src.connect(an);
+    mic = { stream, src, an, bins: new Uint8Array(an.frequencyBinCount), prev: null, low: [], all: [], slow: 0, fast: 0, lastDrop: 0, start: performance.now() };
+    $('mic').classList.add('on'); $('mic').textContent = '■ Stop microphone';
+    say('Listening…');
+  } catch (e) {
+    say('Microphone unavailable. Allow access, and open this page over https or localhost.');
+  }
+}
+function stopMic() {
+  if (!mic) return;
+  mic.stream.getTracks().forEach(t => t.stop()); mic.src.disconnect(); mic = null; stopLights();
+  $('mic').classList.remove('on'); $('mic').textContent = '🎙 Use microphone'; say('');
+}
+function listen() {
+  const m = mic;
+  m.an.getByteFrequencyData(m.bins);
+  const top = Math.max(2, Math.round(150 / (ctx.sampleRate / m.an.fftSize)));
+  let low = 0, flux = 0, loud = 0;
+  for (let i = 1; i < m.bins.length; i++) {
+    const v = m.bins[i] / 255;
+    loud += v;
+    if (i <= top) low += v / top;
+    if (m.prev) flux += Math.max(0, v - m.prev[i] / 255);
+  }
+  loud /= m.bins.length; flux /= m.bins.length;
+  m.prev = m.bins.slice();
+  const s = +$('sens').value, mean = a => a.reduce((x, y) => x + y, 0) / (a.length || 1);
+  const rise = low - (m.low.length ? m.low[m.low.length - 1] : low);
+  const now = performance.now();
+  m.fast += (low - m.fast) * .05; m.slow += (low - m.slow) * .005;
+  if (loud > .04) {
+    if (now - m.start > 6000 && now - m.lastDrop > 12000 && m.fast > .45 && m.fast > m.slow * 1.4) { flash('drop'); m.lastDrop = now; }
+    else if (rise > .14 - s * .011 && low > mean(m.low) * 1.08) flash('kick');
+    else if (flux > mean(m.all) * (2.3 - s * .13) + .008) flash('beat');
+  }
+  m.low.push(low); m.all.push(flux);
+  if (m.low.length > 45) { m.low.shift(); m.all.shift(); }
+}
+/* render loop */
+let prev = performance.now(), frame = 0;
+function tick(t) {
+  const dt = Math.min(.1, (t - prev) / 1000); prev = t;
+  if (song && !audio.paused) {
+    const now = audio.currentTime;
+    while (next < song.events.length && song.events[next].t <= now + .02) {
+      const e = song.events[next++];
+      // in safe mode, keep the screen free just before a drop so the drop always lands
+      const d = song.events.find(x => x.type === 'drop' && x.t > e.t && x.t - e.t < .35);
+      if (now - e.t < .15 && !($('safe').checked && d)) flash(e.type);
+    }
+  }
+  if (mic) listen();
+  level *= Math.exp(-dt / decay);
+  let shown = level;
+  if (burst.length && !$('safe').checked) {
+    const s = performance.now() / 1000;
+    if (s >= burst[0]) { burst.shift(); level = $('bright').value / 100; shown = level; }
+  }
+  flashEl.style.opacity = shown < .01 ? 0 : shown;
+  if (song && frame++ % 4 === 0) draw();
+  requestAnimationFrame(tick);
+}
+requestAnimationFrame(tick);
+/* controls */
+$('agree').onclick = () => $('warn').hidden = true;
+$('file').onchange = e => { load(e.target.files[0]); e.target.value = ''; };
+$('drop').onkeydown = e => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); $('file').click(); } };
+addEventListener('dragover', e => { e.preventDefault(); document.body.classList.add('over'); });
+addEventListener('dragleave', e => { if (!e.relatedTarget) document.body.classList.remove('over'); });
+addEventListener('drop', e => { e.preventDefault(); document.body.classList.remove('over'); if ($('warn').hidden) load(e.dataTransfer.files[0]); });
+$('play').onclick = () => { if (!song) return; stopMic(); audioCtx(); audio.paused ? audio.play() : audio.pause(); };
+wave.onclick = e => { const r = wave.getBoundingClientRect(); audio.currentTime = (e.clientX - r.left) / r.width * audio.duration; };
+$('mic').onclick = () => mic ? stopMic() : startMic();
+$('full').onclick = () => document.fullscreenElement ? document.exitFullscreen() : document.documentElement.requestFullscreen?.();
+$('hide').onclick = e => { e.stopPropagation(); document.body.classList.add('clean'); };
+addEventListener('click', () => document.body.classList.remove('clean'));
+$('sens').onchange = () => { if (song) { song = analyse(mono, rate, +$('sens').value); seek(); } };
+addEventListener('keydown', e => {
+  if (e.key === 'Escape') { job++; audio.pause(); stopMic(); stopLights(); document.body.classList.remove('clean'); }
+});
+}
+</script>
+</body>
+</html>
